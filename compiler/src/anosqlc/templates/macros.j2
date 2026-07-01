@@ -1,0 +1,188 @@
+{#
+  Reusable codegen fragments for anosqlc-generated driver modules.
+  Imported "with context" so `backend`/`frozen` are in scope.
+#}
+{%- macro construct(row, src) -%}
+{% if backend == "namedtuple" %}{{ row }}._make({{ src }}){% else %}{{ row }}(*{{ src }}){% endif %}
+{%- endmacro -%}
+
+{%- macro ret(q, is_async) -%}
+{% if q.kind == "many" %}{{ "AsyncResult" if is_async else "Result" }}[{{ q.row }}]{% elif q.kind == "returning_rows" %}list[{{ q.row }}]{% elif q.kind == "one" %}{{ q.row }} | None{% elif q.kind == "lastrowid" %}int | None{% elif q.kind in ("modify", "modify_many") %}int{% else %}None{% endif %}
+{%- endmacro -%}
+
+{%- macro bindsarg(params) -%}
+{% if params %}, {{ bindsdict(params) }}{% endif %}
+{%- endmacro -%}
+
+{%- macro bindsdict(params) -%}
+{{ "{" }}{% for p in params %}{{ '"' }}{{ p.name }}{{ '": ' }}{{ p.name }}{% if not loop.last %}, {% endif %}{% endfor %}{{ "}" }}
+{%- endmacro -%}
+
+{%- macro struct(name, columns, doc="") -%}
+{% if backend == "namedtuple" %}
+class {{ name }}(NamedTuple):
+{% else %}
+{{ "@dataclass(frozen=True, slots=True)" if frozen else "@dataclass(slots=True)" }}
+class {{ name }}:
+{% endif %}
+{% if doc %}
+    """{{ doc }}"""
+
+{% endif %}
+{% if not columns %}
+    pass
+{% endif %}
+{% for c in columns %}
+    {{ c.name | safe_field }}: {{ c.type }}
+{% endfor %}
+{%- endmacro -%}
+
+{%- macro method(q, is_async) -%}
+{% set aw = "await " if is_async else "" %}
+{% set is_builder = q.kind == "many" %}
+{% set kw = "def" if is_builder else ("async def" if is_async else "def") %}
+{% if q.kind == "modify_many" %}
+    {{ kw }} {{ q.name }}(self, params: Iterable[Any]) -> int:
+{% elif q.params %}
+    {{ kw }} {{ q.name }}(self, *, {% for p in q.params %}{{ p.name }}: {{ p.type }}{% if not loop.last %}, {% endif %}{% endfor %}) -> {{ ret(q, is_async) }}:
+{% else %}
+    {{ kw }} {{ q.name }}(self) -> {{ ret(q, is_async) }}:
+{% endif %}
+{% if q.doc %}
+        """{{ q.doc }}"""
+{% endif %}
+{% if q.kind == "many" %}
+        return {{ "AsyncResult" if is_async else "Result" }}(self._conn, {{ q.sql | pyliteral }}, {{ bindsdict(q.params) }}, lambda _r: {{ construct(q.row, "_r") }}, ({% for f in q.row_fields %}{{ f | pyliteral }}, {% endfor %}))
+{%- elif q.kind == "returning_rows" %}
+        _cur = {{ aw }}self._conn.execute({{ q.sql | pyliteral }}{{ bindsarg(q.params) }})
+        _rows = {{ aw }}_cur.fetchall()
+        return [{{ construct(q.row, "_r") }} for _r in _rows]
+{%- elif q.kind == "one" %}
+        _cur = {{ aw }}self._conn.execute({{ q.sql | pyliteral }}{{ bindsarg(q.params) }})
+        _row = {{ aw }}_cur.fetchone()
+        return {{ construct(q.row, "_row") }} if _row is not None else None
+{%- elif q.kind == "lastrowid" %}
+        _cur = {{ aw }}self._conn.execute({{ q.sql | pyliteral }}{{ bindsarg(q.params) }})
+        return _cur.lastrowid
+{%- elif q.kind == "modify" %}
+        _cur = {{ aw }}self._conn.execute({{ q.sql | pyliteral }}{{ bindsarg(q.params) }})
+        return _cur.rowcount
+{%- elif q.kind == "modify_many" %}
+        _cur = {{ aw }}self._conn.executemany({{ q.sql | pyliteral }}, params)
+        return _cur.rowcount
+{%- elif q.kind == "script" %}
+        {{ aw }}self._conn.executescript({{ q.sql | pyliteral }})
+{%- endif %}
+{%- endmacro -%}
+
+{%- macro transaction_method(is_async) -%}
+{% set cls = "AsyncQueries" if is_async else "Queries" %}
+{% if is_async %}
+    @asynccontextmanager
+    async def transaction(self) -> AsyncIterator[{{ cls }}]:
+        """Run queries in a transaction: ``async with q.transaction() as tx:``.
+
+        BEGIN on enter, COMMIT on exit, ROLLBACK on exception. Call query methods
+        on the yielded ``tx`` (it is this same handle, bound to the open txn). Any
+        pending autocommit-mode transaction is flushed first, so this works the
+        same whether the connection is in autocommit or legacy isolation mode.
+        """
+        _conn = self._conn
+        if _conn.in_transaction:
+            await _conn.commit()
+        await _conn.execute("BEGIN")
+        try:
+            yield self
+        except BaseException:
+            await _conn.execute("ROLLBACK")
+            raise
+        else:
+            await _conn.execute("COMMIT")
+{% else %}
+    @contextmanager
+    def transaction(self) -> Iterator[{{ cls }}]:
+        """Run queries in a transaction: ``with q.transaction() as tx:``.
+
+        BEGIN on enter, COMMIT on exit, ROLLBACK on exception. Call query methods
+        on the yielded ``tx`` (it is this same handle, bound to the open txn). Any
+        pending autocommit-mode transaction is flushed first, so this works the
+        same whether the connection is in autocommit or legacy isolation mode.
+        """
+        _conn = self._conn
+        if _conn.in_transaction:
+            _conn.commit()
+        _conn.execute("BEGIN")
+        try:
+            yield self
+        except BaseException:
+            _conn.execute("ROLLBACK")
+            raise
+        else:
+            _conn.execute("COMMIT")
+{% endif %}
+{%- endmacro -%}
+
+{%- macro migrate_method(is_async) -%}
+{% set aw = "await " if is_async else "" %}
+{% set kw = "async def" if is_async else "def" %}
+    {{ kw }} migrate(self) -> list[str]:
+        """Apply pending migrations in name order; return the names applied.
+
+        Tracked in ``anosqlc_migration`` by name + sha256(sql). Idempotent.
+        """
+        _conn = self._conn
+        {{ aw }}_conn.execute({{ "CREATE TABLE IF NOT EXISTS anosqlc_migration (name TEXT PRIMARY KEY NOT NULL, sha256 TEXT NOT NULL, applied_at TEXT NOT NULL)" | pyliteral }})
+        _cur = {{ aw }}_conn.execute({{ "SELECT name FROM anosqlc_migration" | pyliteral }})
+        _done = {{ "{" }}r[0] for r in {{ aw }}_cur.fetchall(){{ "}" }}
+        _applied: list[str] = []
+        for _name, _sql in _MIGRATIONS:
+            if _name in _done:
+                continue
+            {{ aw }}_conn.executescript(_sql)
+            {{ aw }}_conn.execute(
+                {{ "INSERT INTO anosqlc_migration (name, sha256, applied_at) VALUES (?, ?, datetime('now'))" | pyliteral }},
+                (_name, sha256(_sql.encode("utf-8")).hexdigest()),
+            )
+            {{ aw }}_conn.commit()
+            _applied.append(_name)
+        return _applied
+{%- endmacro -%}
+
+{%- macro factory() -%}
+def connect(path: str, *, hooks: tuple = (), pragmas: tuple[str, ...] = DEFAULT_PRAGMAS) -> Queries:
+    """Open a sync connection (house pragmas + open-time hooks) as a Queries handle.
+
+    Pass ``hooks=[Migrator(SCHEMA, ...)]`` (from anosqlc_migrate) to reconcile the
+    declared schema and run datamods on open."""
+    return Queries(ConnectionBuilder(path, pragmas=pragmas).with_hooks(*hooks).open())
+
+
+async def connect_async(path: str, *, hooks: tuple = (), pragmas: tuple[str, ...] = DEFAULT_PRAGMAS) -> AsyncQueries:
+    """Open an aiosqlite connection (house pragmas + open-time hooks) as an AsyncQueries handle.
+
+    Pass ``hooks=[AsyncMigrator(SCHEMA, ...)]`` (from anosqlc_migrate) to reconcile
+    the declared schema and run datamods on open."""
+    return AsyncQueries(await AsyncConnectionBuilder(path, pragmas=pragmas).with_hooks(*hooks).open())
+{%- endmacro -%}
+
+{%- macro query_class(is_async, queries, has_migrations) -%}
+{% set cls = "AsyncQueries" if is_async else "Queries" %}
+{% set conn_t = "aiosqlite.Connection" if is_async else "sqlite3.Connection" %}
+{% set kind = "Asynchronous" if is_async else "Synchronous" %}
+{% set drv = "an aiosqlite" if is_async else "a sqlite3" %}
+class {{ cls }}:
+    """{{ kind }} query API bound to {{ drv }} connection. Returns inert structs."""
+
+    def __init__(self, conn: {{ conn_t }}) -> None:
+        self._conn = conn
+{% for q in queries %}
+
+{{ method(q, is_async) }}
+{% endfor %}
+
+{{ transaction_method(is_async) }}
+{% if has_migrations %}
+
+{{ migrate_method(is_async) }}
+{% endif %}
+{%- endmacro -%}

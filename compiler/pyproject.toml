@@ -1,0 +1,26 @@
+[project]
+license = "MIT"
+name = "anosqlc"
+version = "0.1.0"
+description = "A SQL-to-Python query compiler — the data-unmodel."
+requires-python = ">=3.12"
+dependencies = [
+    "jinja2",
+]
+
+[project.scripts]
+anosqlc = "anosqlc.__main__:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/anosqlc"]
+
+[tool.uv]
+package = true
+
+[tool.pytest.ini_options]
+testpaths = ["test"]
+addopts = "-ra"
