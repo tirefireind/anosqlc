@@ -17,6 +17,8 @@ from anosqlc.model import Column, Module, Op, Param, Query, RowType, Table, pasc
 from anosqlc.parse import RawQuery
 
 _INSERT_INTO = re.compile(r"insert\s+(?:or\s+\w+\s+)?into\s+(\"[^\"]+\"|`[^`]+`|\w+)", re.IGNORECASE)
+_UPDATE = re.compile(r"update\s+(?:or\s+\w+\s+)?(\"[^\"]+\"|`[^`]+`|\w+)", re.IGNORECASE)
+_DELETE_FROM = re.compile(r"delete\s+from\s+(\"[^\"]+\"|`[^`]+`|\w+)", re.IGNORECASE)
 _RETURNING = re.compile(r"\breturning\b\s+(.*?)\s*;?\s*$", re.IGNORECASE | re.DOTALL)
 
 
@@ -111,9 +113,30 @@ def _returning_row(query_name: str, q: RawQuery, schema: _Schema) -> RowType | N
     return _row_from_columns(query_name, names, schema)
 
 
+def _target_table(sql: str, schema: _Schema) -> Table | None:
+    """The single table a mutation writes, if the SQL names one unambiguously.
+
+    Only INSERT/UPDATE/DELETE have one — a SELECT can join several, and picking
+    one of those to type its params against would guess wrong, so those return
+    None and fall back to the map-wide lookup.
+    """
+    for pat in (_INSERT_INTO, _UPDATE, _DELETE_FROM):
+        m = pat.search(sql)
+        if m:
+            return schema.table_by_sql(_unquote(m.group(1)))
+    return None
+
+
 def _resolve_params(q: RawQuery, schema: _Schema) -> tuple[Param, ...]:
-    # A param named after a column adopts that column's type; otherwise Any.
-    return tuple(Param(name=p, type=schema.type_of(p)) for p in q.param_names)
+    # A param named after a column adopts that column's type. Prefer the query's
+    # own target table, where a name is unambiguous, over the map-wide bare-name
+    # lookup — that one collapses to Any whenever a column name means different
+    # types in different tables (`price` is `float` in one, `float | None` in
+    # another), which is exactly the case that left hand-written INSERT params
+    # untyped even though the target column's type was known all along.
+    table = _target_table(q.sql, schema)
+    local = {c.name: c.type for c in table.columns} if table else {}
+    return tuple(Param(name=p, type=local.get(p) or schema.type_of(p)) for p in q.param_names)
 
 
 def resolve(raws: list[RawQuery], dialect: Dialect, *, crud: bool = True) -> Module:

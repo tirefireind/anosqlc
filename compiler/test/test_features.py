@@ -96,6 +96,42 @@ def test_insert_omits_only_autoincrement_not_natural_int_pk():
     assert "replace_auto" not in by_name
 
 
+def test_mutation_param_typed_from_its_target_table():
+    # `amount` is float in one table and float | None in another, so the map-wide
+    # bare-name lookup is ambiguous and falls back to Any. A hand-written INSERT
+    # names its target table, so its param takes that table's column type instead.
+    sql = """
+    -- name: migration_0001#
+    CREATE TABLE firm (id INTEGER PRIMARY KEY, amount REAL NOT NULL);
+    CREATE TABLE loose (id INTEGER PRIMARY KEY, amount REAL);
+    -- name: set_loose<!
+    INSERT INTO loose (id, amount) VALUES (:id, :amount) RETURNING *;
+    -- name: set_firm<!
+    INSERT INTO firm (id, amount) VALUES (:id, :amount) RETURNING *;
+    """
+    by_name = {q.name: q for q in _module(sql).queries}
+    loose = {p.name: p.type for p in by_name["set_loose"].params}
+    firm = {p.name: p.type for p in by_name["set_firm"].params}
+    # Same param name, opposite tables: each takes its own target's type, and
+    # neither collapses to Any the way the ambiguous bare-name lookup would.
+    assert loose["amount"] == "float | None"
+    assert firm["amount"] == "float"
+
+
+def test_select_param_stays_on_the_bare_name_lookup():
+    # A SELECT can join several tables, so there is no single target to type its
+    # params against — an unambiguous column name still resolves, and a genuinely
+    # ambiguous one is left Any rather than guessed.
+    sql = """
+    -- name: migration_0001#
+    CREATE TABLE t (id INTEGER PRIMARY KEY, label TEXT NOT NULL);
+    -- name: by_label
+    SELECT * FROM t WHERE label = :label;
+    """
+    q = {x.name: x for x in _module(sql).queries}["by_label"]
+    assert {p.name: p.type for p in q.params}["label"] == "str"
+
+
 def test_crud_toggle():
     sql = """
     -- name: migration_0001#
