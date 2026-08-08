@@ -54,20 +54,32 @@ def _plan(live: dict[str, dict[str, Column]], target: dict[str, dict[str, Column
 
 
 def reconcile(conn, declared_sql: str) -> list[str]:
-    """Reconcile a sync connection to ``declared_sql``; return the DDL applied."""
-    conn.executescript(declared_sql)  # create missing tables/indexes (declared uses IF NOT EXISTS)
+    """Reconcile a sync connection to ``declared_sql``; return the DDL applied.
+
+    Add the missing columns FIRST, then run the declared script. Order matters: a
+    declared ``CREATE INDEX`` may sit on a column this reconcile ALTERs in, so the
+    ADD COLUMN has to land before ``executescript`` reaches that index — otherwise
+    the index create fails "no such column" on a legacy table that predates it.
+    The plan is computed against the pre-``executescript`` live state (a missing
+    table has no columns to add — its declared CREATE makes it whole).
+    """
     plan = _plan(reflect(conn), target_schema(declared_sql))
     for ddl in plan:
         conn.execute(ddl)
+    conn.executescript(declared_sql)  # create missing tables + indexes (declared uses IF NOT EXISTS)
     conn.commit()
     return plan
 
 
 async def reconcile_async(conn, declared_sql: str) -> list[str]:
-    """Reconcile an aiosqlite connection to ``declared_sql``; return the DDL applied."""
-    await conn.executescript(declared_sql)
+    """Reconcile an aiosqlite connection to ``declared_sql``; return the DDL applied.
+
+    ALTERs before ``executescript``, for the same reason as :func:`reconcile` — a
+    declared index on a reconcile-added column must not be created before its column.
+    """
     plan = _plan(await reflect_async(conn), target_schema(declared_sql))  # target is sync :memory:
     for ddl in plan:
         await conn.execute(ddl)
+    await conn.executescript(declared_sql)
     await conn.commit()
     return plan

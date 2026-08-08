@@ -34,6 +34,24 @@ def test_reconcile_creates_then_adds_columns():
     assert conn.execute("SELECT c FROM t").fetchone()[0] == 0  # constant default backfilled
 
 
+def test_reconcile_adds_column_before_indexing_it():
+    # The legacy case: a table that predates a column the declared schema now
+    # indexes. Reconcile must ADD the column before the declared CREATE INDEX runs,
+    # or the index create fails "no such column". Regression for the ALTER-then-
+    # executescript ordering.
+    conn = sqlite3.connect(":memory:")
+    reconcile(conn, "CREATE TABLE IF NOT EXISTS t (id INTEGER PRIMARY KEY, a TEXT NOT NULL);")  # no `tag` yet
+    conn.execute("INSERT INTO t (a) VALUES ('x')")
+    declared = (
+        "CREATE TABLE IF NOT EXISTS t (id INTEGER PRIMARY KEY, a TEXT NOT NULL, tag TEXT);\n"
+        "CREATE INDEX IF NOT EXISTS t_tag ON t (tag);"
+    )
+    applied = reconcile(conn, declared)
+    assert any('ADD COLUMN "tag"' in d for d in applied)
+    assert "tag" in _cols(conn, "t")
+    assert "t_tag" in {r[1] for r in conn.execute('PRAGMA index_list("t")').fetchall()}
+
+
 def test_reconcile_is_idempotent_and_never_drops():
     conn = sqlite3.connect(":memory:")
     reconcile(conn, V2)
