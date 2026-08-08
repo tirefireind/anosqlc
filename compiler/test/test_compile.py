@@ -256,6 +256,60 @@ def test_builder_filter():
     assert len(base.fetchall()) == 6
 
 
+def test_builder_filter_in():
+    ns = build()
+    q = ns["Queries"](synced(ns))
+    # reviews PK is (pr_number, head_sha); seed distinct rows to filter as tuples.
+    for pr in range(4):
+        q.upsert_reviews(pr_number=pr, head_sha=f"h{pr}", state="OPEN", note=None)
+    keys = lambda rows: sorted((r.pr_number, r.head_sha) for r in rows)  # noqa: E731
+    # multi-column IN: only the exact (pr_number, head_sha) pairs match
+    got = q.list_reviews().filter_in(("pr_number", "head_sha"), [(0, "h0"), (2, "h2")]).fetchall()
+    assert keys(got) == [(0, "h0"), (2, "h2")]
+    # a pair that isn't a real row matches nothing (it's a tuple, not an OR of columns)
+    assert q.list_reviews().filter_in(("pr_number", "head_sha"), [(0, "h2")]).fetchall() == []
+    # NOT IN via negate=True
+    got = q.list_reviews().filter_in(("pr_number", "head_sha"), [(0, "h0"), (1, "h1")], negate=True).fetchall()
+    assert keys(got) == [(2, "h2"), (3, "h3")]
+    # empty membership matches nothing (everything, negated) — mirrors scalar `in`
+    assert q.list_reviews().filter_in(("pr_number", "head_sha"), []).fetchall() == []
+    assert len(q.list_reviews().filter_in(("pr_number",), [], negate=True).fetchall()) == 4
+    # single-column form works too
+    assert keys(q.list_reviews().filter_in(("pr_number",), [(1,), (3,)]).fetchall()) == [(1, "h1"), (3, "h3")]
+    # composes (AND) with scalar filters and order
+    res = q.list_reviews().filter(state="OPEN").filter_in(("pr_number",), [(0,), (2,)]).order_by("pr_number")
+    assert [r.pr_number for r in res.fetchall()] == [0, 2]
+    # every column is validated against the row struct (injection-safe)
+    with pytest.raises(ValueError, match="unknown column"):
+        q.list_reviews().filter_in(("pr_number; DROP TABLE reviews",), [(1,)])
+    # each row must match the column arity
+    with pytest.raises(ValueError, match="does not match"):
+        q.list_reviews().filter_in(("pr_number", "head_sha"), [(1,)])
+    with pytest.raises(TypeError, match="at least one column"):
+        q.list_reviews().filter_in((), [])
+    # immutable: filtering returns a new builder, base is unchanged
+    base = q.list_reviews()
+    assert len(base.filter_in(("pr_number",), [(0,)]).fetchall()) == 1
+    assert len(base.fetchall()) == 4
+
+
+def test_async_builder_filter_in():
+    ns = build()
+
+    async def go():
+        async with aiosqlite.connect(":memory:", isolation_level=None) as ac:
+            aq = ns["AsyncQueries"](ac)
+            await aq.migrate()
+            for pr in range(3):
+                await aq.upsert_reviews(pr_number=pr, head_sha=f"h{pr}", state="OPEN", note=None)
+            got = await aq.list_reviews().filter_in(("pr_number", "head_sha"), [(0, "h0"), (2, "h2")]).fetchall()
+            assert sorted(r.pr_number for r in got) == [0, 2]
+            neg = await aq.list_reviews().filter_in(("pr_number",), [(1,)], negate=True).fetchall()
+            assert sorted(r.pr_number for r in neg) == [0, 2]
+
+    asyncio.run(go())
+
+
 def test_async_transaction_and_streaming():
     ns = build()
 

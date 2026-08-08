@@ -4,9 +4,9 @@ The constant half of a generated driver's read path. A generated ``many``-query
 method returns a :class:`Result` (or :class:`AsyncResult`) bound to the
 connection, the base SQL, and the row mapper; nothing runs until the caller
 iterates or calls ``.fetchall()`` / ``.fetchone()``. ``.filter()`` /
-``.order_by()`` / ``.limit()`` / ``.offset()`` return a *new* builder, composing
-clauses onto the base query as a subquery wrapper so they stay valid even when
-the base has its own ``WHERE`` / ``ORDER BY`` / ``LIMIT``.
+``.filter_in()`` / ``.order_by()`` / ``.limit()`` / ``.offset()`` return a *new*
+builder, composing clauses onto the base query as a subquery wrapper so they stay
+valid even when the base has its own ``WHERE`` / ``ORDER BY`` / ``LIMIT``.
 
 This code is identical for every generated module, so it lives here and is
 imported, not re-emitted. Filter/order columns are validated against the row's
@@ -56,6 +56,52 @@ def _make_filters(fields: tuple[str, ...], args: tuple, mode: str, kwargs: dict)
     return tuple(out)
 
 
+def _make_tuple_filter(fields: tuple[str, ...], columns, values, negate: bool) -> tuple:
+    """Validate a ``.filter_in()`` call into a single (columns, mode, rows) triple.
+
+    ``columns`` is a *tuple* of column names (each checked against the row's
+    fields, so none can be injected) and ``rows`` is a tuple of value tuples,
+    each the same width as ``columns``. Carried alongside scalar filters; the
+    tuple ``columns`` is what tells :func:`_apply_clauses` to emit a row-value
+    ``IN`` instead of a scalar comparison.
+    """
+    cols = tuple(columns)
+    if not cols:
+        raise TypeError("filter_in requires at least one column")
+    for c in cols:
+        if c not in fields:
+            raise ValueError(f"cannot filter on unknown column: {c!r}")
+    rows = tuple(tuple(v) for v in values)
+    for row in rows:
+        if len(row) != len(cols):
+            raise ValueError(f"filter_in row {row!r} does not match {len(cols)} column(s)")
+    return (cols, "notin" if negate else "in", rows)
+
+
+def _tuple_in_cond(cols: tuple, fmode: str, rows: tuple, i: int, params: dict) -> str:
+    """Render a row-value membership condition, binding every value.
+
+    ``(c1, c2) IN (VALUES (:p, :p), ...)`` (or ``NOT IN``). Only the quoted
+    column names are interpolated — already validated in :func:`_make_tuple_filter`
+    — so there is no injection surface. An empty ``rows`` degenerates to a
+    constant (matches nothing for ``IN``, everything for ``NOT IN``), mirroring
+    the scalar empty-``in`` behaviour.
+    """
+    if not rows:
+        return "0" if fmode == "in" else "1"
+    qcols = "(" + ", ".join(f'"{c}"' for c in cols) + ")"
+    tuples = []
+    for r, row in enumerate(rows):
+        placeholders = []
+        for c, v in enumerate(row):
+            key = f"_anosqlc_t{i}_{r}_{c}"
+            params[key] = v
+            placeholders.append(f":{key}")
+        tuples.append("(" + ", ".join(placeholders) + ")")
+    joiner = " IN (VALUES " if fmode == "in" else " NOT IN (VALUES "
+    return qcols + joiner + ", ".join(tuples) + ")"
+
+
 def _apply_clauses(sql: str, params: dict, filters: tuple, order: tuple, limit, offset) -> tuple[str, dict]:
     """Compose filter/order_by/limit/offset onto a base query.
 
@@ -71,6 +117,9 @@ def _apply_clauses(sql: str, params: dict, filters: tuple, order: tuple, limit, 
     if filters:
         conds = []
         for i, (col, fmode, val) in enumerate(filters):
+            if isinstance(col, tuple):  # row-value membership from .filter_in()
+                conds.append(_tuple_in_cond(col, fmode, val, i, params))
+                continue
             qc = f'"{col}"'
             if fmode in ("in", "notin"):
                 if not val:
@@ -163,6 +212,18 @@ class Result(Generic[_T]):
         """
         return self._copy(filters=self._filters + _make_filters(self._fields, args, mode, kwargs))
 
+    def filter_in(self, columns, values, *, negate: bool = False) -> Result[_T]:
+        """Keep rows whose ``columns`` tuple is a member of ``values``.
+
+        ``.filter_in(("connector", "subject"), [(c1, s1), (c2, s2)])`` →
+        ``WHERE (connector, subject) IN ((c1, s1), (c2, s2))``; ``negate=True``
+        emits ``NOT IN``. This is the multi-column companion to
+        ``.filter(col, vals, mode="in")``. Every column is validated against the
+        row's fields (so it can't be injected) and every value is bound. An empty
+        ``values`` matches nothing (everything, negated).
+        """
+        return self._copy(filters=self._filters + (_make_tuple_filter(self._fields, columns, values, negate),))
+
     def order_by(self, column: str, *, desc: bool = False) -> Result[_T]:
         if column not in self._fields:
             raise ValueError(f"cannot order_by unknown column: {column!r}")
@@ -253,6 +314,18 @@ class AsyncResult(Generic[_T]):
         column is validated against the row's fields (so it can't be injected).
         """
         return self._copy(filters=self._filters + _make_filters(self._fields, args, mode, kwargs))
+
+    def filter_in(self, columns, values, *, negate: bool = False) -> AsyncResult[_T]:
+        """Keep rows whose ``columns`` tuple is a member of ``values``.
+
+        ``.filter_in(("connector", "subject"), [(c1, s1), (c2, s2)])`` →
+        ``WHERE (connector, subject) IN ((c1, s1), (c2, s2))``; ``negate=True``
+        emits ``NOT IN``. This is the multi-column companion to
+        ``.filter(col, vals, mode="in")``. Every column is validated against the
+        row's fields (so it can't be injected) and every value is bound. An empty
+        ``values`` matches nothing (everything, negated).
+        """
+        return self._copy(filters=self._filters + (_make_tuple_filter(self._fields, columns, values, negate),))
 
     def order_by(self, column: str, *, desc: bool = False) -> AsyncResult[_T]:
         if column not in self._fields:
