@@ -2,8 +2,14 @@
   Reusable codegen fragments for anosqlc-generated driver modules.
   Imported "with context" so `backend`/`frozen` are in scope.
 #}
-{%- macro construct(row, src) -%}
-{% if backend == "namedtuple" %}{{ row }}._make({{ src }}){% else %}{{ row }}(*{{ src }}){% endif %}
+{#
+  Build a struct from a row. Positional by default (`Row(*row)` / `Row._make`);
+  when `by_name` is set, key each field off the column name (`Row(f=row["col"])`),
+  which is robust to a live DB whose physical column order differs from the
+  declared schema. `cols` are the row's output column names (in declared order).
+#}
+{%- macro construct(row, src, cols) -%}
+{% if by_name %}{{ row }}({% for c in cols %}{{ c | safe_field }}={{ src }}[{{ c | pyliteral }}]{% if not loop.last %}, {% endif %}{% endfor %}){% elif backend == "namedtuple" %}{{ row }}._make({{ src }}){% else %}{{ row }}(*{{ src }}){% endif %}
 {%- endmacro -%}
 
 {%- macro ret(q, is_async) -%}
@@ -52,15 +58,15 @@ class {{ name }}:
         """{{ q.doc }}"""
 {% endif %}
 {% if q.kind == "many" %}
-        return {{ "AsyncResult" if is_async else "Result" }}(self._conn, {{ q.sql | pyliteral }}, {{ bindsdict(q.params) }}, lambda _r: {{ construct(q.row, "_r") }}, ({% for f in q.row_fields %}{{ f | pyliteral }}, {% endfor %}))
+        return {{ "AsyncResult" if is_async else "Result" }}(self._conn, {{ q.sql | pyliteral }}, {{ bindsdict(q.params) }}, lambda _r: {{ construct(q.row, "_r", q.row_fields) }}, ({% for f in q.row_fields %}{{ f | pyliteral }}, {% endfor %}))
 {%- elif q.kind == "returning_rows" %}
         _cur = {{ aw }}self._conn.execute({{ q.sql | pyliteral }}{{ bindsarg(q.params) }})
         _rows = {{ aw }}_cur.fetchall()
-        return [{{ construct(q.row, "_r") }} for _r in _rows]
+        return [{{ construct(q.row, "_r", q.row_fields) }} for _r in _rows]
 {%- elif q.kind == "one" %}
         _cur = {{ aw }}self._conn.execute({{ q.sql | pyliteral }}{{ bindsarg(q.params) }})
         _row = {{ aw }}_cur.fetchone()
-        return {{ construct(q.row, "_row") }} if _row is not None else None
+        return {{ construct(q.row, "_row", q.row_fields) }} if _row is not None else None
 {%- elif q.kind == "lastrowid" %}
         _cur = {{ aw }}self._conn.execute({{ q.sql | pyliteral }}{{ bindsarg(q.params) }})
         return _cur.lastrowid
@@ -171,7 +177,15 @@ async def connect_async(path: str, *, hooks: tuple = (), pragmas: tuple[str, ...
 {% set kind = "Asynchronous" if is_async else "Synchronous" %}
 {% set drv = "an aiosqlite" if is_async else "a sqlite3" %}
 class {{ cls }}:
+{% if by_name %}
+    """{{ kind }} query API bound to {{ drv }} connection. Returns inert structs.
+
+    Rows are mapped to structs BY COLUMN NAME, so the connection MUST use a
+    name-accessible row factory (``{{ "aiosqlite.Row" if is_async else "sqlite3.Row" }}``).
+    """
+{% else %}
     """{{ kind }} query API bound to {{ drv }} connection. Returns inert structs."""
+{% endif %}
 
     def __init__(self, conn: {{ conn_t }}) -> None:
         self._conn = conn

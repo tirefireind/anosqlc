@@ -21,11 +21,22 @@ from anosqlc_migrate import AsyncMigrator, Migrator
 FIXTURE = (Path(__file__).parent / "fixtures" / "reviews.sql").read_text()
 
 
-def build(backend: str = "dataclass", frozen: bool = False) -> dict:
-    src = compile_texts([FIXTURE], Options(backend=backend, frozen=frozen, source="reviews.sql"))
+def build(backend: str = "dataclass", frozen: bool = False, by_name: bool = False) -> dict:
+    src = compile_texts([FIXTURE], Options(backend=backend, frozen=frozen, by_name=by_name, source="reviews.sql"))
     ns: dict = {}
     exec(compile(src, "<anosqlc:reviews>", "exec"), ns)  # noqa: S102 - generated, trusted
     return ns
+
+
+# A ``reviews`` table whose PHYSICAL column order is reversed from the declared
+# schema (pr_number, head_sha, state, note) — the shape a legacy DB ends up with
+# when columns were appended out-of-order by historical ALTERs. Column NAMES match
+# the schema; only the position differs. `SELECT *` returns them in this order.
+_REVERSED_REVIEWS = (
+    "CREATE TABLE reviews ("
+    "note TEXT, state TEXT NOT NULL, head_sha TEXT NOT NULL, pr_number INTEGER NOT NULL, "
+    "PRIMARY KEY (pr_number, head_sha))"
+)
 
 
 def synced(ns: dict) -> sqlite3.Connection:
@@ -306,6 +317,52 @@ def test_async_builder_filter_in():
             assert sorted(r.pr_number for r in got) == [0, 2]
             neg = await aq.list_reviews().filter_in(("pr_number",), [(1,)], negate=True).fetchall()
             assert sorted(r.pr_number for r in neg) == [0, 2]
+
+    asyncio.run(go())
+
+
+def test_by_name_maps_by_column_not_position():
+    # by_name mode keys each struct field off its column name, so a live table
+    # whose physical column order differs from the declared schema still maps
+    # correctly — the whole point for adopting anosqlc into a legacy DB.
+    ns = build(by_name=True)
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row  # name-accessible rows are required by by_name
+    conn.execute(_REVERSED_REVIEWS)
+    q = ns["Queries"](conn)
+    q.upsert_reviews(pr_number=7, head_sha="h7", state="APPROVED", note="hi")  # named binds: order-free
+    (row,) = q.list_reviews().fetchall()  # SELECT * -> physical (reversed) order
+    assert (row.pr_number, row.head_sha, row.state, row.note) == (7, "h7", "APPROVED", "hi")
+    assert isinstance(row.pr_number, int)  # positional would have mapped "hi" here
+    # SELECT_ONE and RETURNING_* rows go through the same construct macro, so they
+    # are name-mapped by the same code path this asserts.
+
+
+def test_positional_scrambles_reordered_columns():
+    # The characterization contrast: the DEFAULT positional backend mis-assigns on
+    # the same reversed table (declared field order vs reversed row order) — this is
+    # exactly the hazard by_name fixes for legacy DBs.
+    ns = build()  # positional (default)
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row
+    conn.execute(_REVERSED_REVIEWS)
+    q = ns["Queries"](conn)
+    q.upsert_reviews(pr_number=7, head_sha="h7", state="APPROVED", note="hi")
+    (row,) = q.list_reviews().fetchall()
+    assert row.pr_number == "hi"  # first struct field gets the first physical column ("note")
+
+
+def test_async_by_name_maps_by_column():
+    ns = build(by_name=True)
+
+    async def go():
+        async with aiosqlite.connect(":memory:", isolation_level=None) as ac:
+            ac.row_factory = aiosqlite.Row
+            await ac.execute(_REVERSED_REVIEWS)
+            aq = ns["AsyncQueries"](ac)
+            await aq.upsert_reviews(pr_number=3, head_sha="h3", state="OPEN", note=None)
+            (row,) = await aq.list_reviews().fetchall()
+            assert (row.pr_number, row.head_sha, row.state, row.note) == (3, "h3", "OPEN", None)
 
     asyncio.run(go())
 

@@ -42,6 +42,12 @@ def main(argv: list[str] | None = None) -> int:
         action="store_false",
         help="do not auto-generate CRUD per table (on by default)",
     )
+    ap.add_argument(
+        "--by-name",
+        action="store_true",
+        help="map rows to structs by column name, not position (order-robust for legacy "
+        "DBs; requires a name-accessible row factory like sqlite3.Row / aiosqlite.Row)",
+    )
     ap.add_argument("--module-doc", default=None, help="docstring for the generated module")
     args = ap.parse_args(argv)
 
@@ -55,6 +61,7 @@ def main(argv: list[str] | None = None) -> int:
         dialect=args.dialect,
         driver=args.driver,
         crud=args.crud,
+        by_name=args.by_name,
         source=", ".join(os.path.basename(p) for p in paths),
         **({"module_doc": args.module_doc} if args.module_doc else {}),
     )

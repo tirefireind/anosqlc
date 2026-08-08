@@ -32,6 +32,15 @@ class Options:
     driver: str = "sqlite3"
     dialect: str = "sqlite3"
     crud: bool = True  # auto-generate CRUD per table (hand-written queries override)
+    # Map rows to structs by COLUMN NAME instead of by position. The default
+    # (positional, `Row(*row)`) is correct when the live DB's physical column
+    # order matches the declared schema — true for greenfield DBs anosqlc owns.
+    # For a legacy DB whose columns were added out-of-order by historical ALTERs,
+    # `SELECT *` order won't match the declared struct, so positional mapping
+    # mis-assigns fields; `by_name` (`Row(col=row["col"], ...)`) is order-robust.
+    # It requires the connection to use a name-accessible row factory
+    # (sqlite3.Row / aiosqlite.Row).
+    by_name: bool = False
     module_doc: str = "Generated SQL driver. Inert structs + sync/async query classes."
     source: str = "<unknown>"
 
@@ -153,6 +162,7 @@ def _context(module: Module, opts: Options) -> dict:
         "source": opts.source,
         "backend": opts.backend,
         "frozen": opts.frozen,
+        "by_name": opts.by_name,
         "dialect": opts.dialect,
         "module_doc": opts.module_doc,
         "needs_iterable": needs_iterable,
