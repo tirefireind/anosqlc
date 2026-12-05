@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import sqlite3
 import tempfile
 from pathlib import Path
 
+import pytest
 from anosqlc_runtime import AsyncConnectionBuilder, ConnectionBuilder
 
 
@@ -25,6 +27,20 @@ def test_builder_applies_pragmas_and_runs_hooks():
         assert rec.opened == [conn]  # the hook ran at open
         assert conn.execute("PRAGMA journal_mode").fetchone()[0].lower() == "wal"
         conn.execute("INSERT INTO t VALUES (1)")  # the hook created the table
+
+
+def test_builder_opens_a_uri_read_only():
+
+    with tempfile.TemporaryDirectory() as d:
+        path = Path(d) / "t.db"
+        writer = ConnectionBuilder(str(path)).open()
+        writer.execute("CREATE TABLE t (x)")
+        writer.execute("INSERT INTO t VALUES (1)")
+        writer.close()
+        reader = ConnectionBuilder(path.as_uri() + "?mode=ro", pragmas=("query_only=ON",), uri=True).open()
+        assert reader.execute("SELECT x FROM t").fetchall() == [(1,)]
+        with pytest.raises(sqlite3.OperationalError, match="readonly"):
+            reader.execute("INSERT INTO t VALUES (2)")
 
 
 class _AsyncRecorder:

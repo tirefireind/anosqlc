@@ -172,10 +172,11 @@ class Queries:
         return _cur.rowcount
 
     @contextmanager
-    def transaction(self) -> Iterator[Queries]:
+    def transaction(self, mode: str = "DEFERRED") -> Iterator[Queries]:
         """Run queries in a transaction: ``with q.transaction() as tx:``.
 
-        BEGIN on enter, COMMIT on exit, ROLLBACK on exception. Call query methods
+        BEGIN (DEFERRED by default; IMMEDIATE takes the write lock at once) on enter,
+        COMMIT on exit, ROLLBACK on exception. Call query methods
         on the yielded ``tx`` (it is this same handle, bound to the open txn). Any
         pending autocommit-mode transaction is flushed first, so this works the
         same whether the connection is in autocommit or legacy isolation mode.
@@ -183,7 +184,9 @@ class Queries:
         _conn = self._conn
         if _conn.in_transaction:
             _conn.commit()
-        _conn.execute("BEGIN")
+        if mode not in ("DEFERRED", "IMMEDIATE", "EXCLUSIVE"):
+            raise ValueError(f"a transaction's mode is DEFERRED, IMMEDIATE or EXCLUSIVE, not {mode!r}")
+        _conn.execute(f"BEGIN {mode}")
         try:
             yield self
         except BaseException:
@@ -324,10 +327,11 @@ class AsyncQueries:
         return _cur.rowcount
 
     @asynccontextmanager
-    async def transaction(self) -> AsyncIterator[AsyncQueries]:
+    async def transaction(self, mode: str = "DEFERRED") -> AsyncIterator[AsyncQueries]:
         """Run queries in a transaction: ``async with q.transaction() as tx:``.
 
-        BEGIN on enter, COMMIT on exit, ROLLBACK on exception. Call query methods
+        BEGIN (DEFERRED by default; IMMEDIATE takes the write lock at once) on enter,
+        COMMIT on exit, ROLLBACK on exception. Call query methods
         on the yielded ``tx`` (it is this same handle, bound to the open txn). Any
         pending autocommit-mode transaction is flushed first, so this works the
         same whether the connection is in autocommit or legacy isolation mode.
@@ -335,7 +339,9 @@ class AsyncQueries:
         _conn = self._conn
         if _conn.in_transaction:
             await _conn.commit()
-        await _conn.execute("BEGIN")
+        if mode not in ("DEFERRED", "IMMEDIATE", "EXCLUSIVE"):
+            raise ValueError(f"a transaction's mode is DEFERRED, IMMEDIATE or EXCLUSIVE, not {mode!r}")
+        await _conn.execute(f"BEGIN {mode}")
         try:
             yield self
         except BaseException:

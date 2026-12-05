@@ -191,6 +191,23 @@ def test_transaction_commits_and_rolls_back():
     assert q.list_dispatches(pr_number=8).fetchall() == []  # rolled back
 
 
+def test_an_immediate_transaction_holds_the_write_lock_from_its_start(tmp_path):
+    ns = build()
+    path = tmp_path / "store.db"
+    first, second = sqlite3.connect(path, timeout=0), sqlite3.connect(path, timeout=0)
+    ns["Queries"](first).migrate()
+    q = ns["Queries"](first)
+    with q.transaction(mode="IMMEDIATE"):
+        # No write has happened yet, but the lock is taken: another writer cannot begin.
+        with pytest.raises(sqlite3.OperationalError, match="locked"):
+            second.execute("BEGIN IMMEDIATE")
+    second.execute("BEGIN IMMEDIATE")  # Released on commit.
+    second.execute("ROLLBACK")
+    with pytest.raises(ValueError, match="DEFERRED, IMMEDIATE or EXCLUSIVE"):
+        with q.transaction(mode="IMMEDIATE; DROP TABLE reviews"):
+            pass
+
+
 def test_builder_order_limit_offset():
     ns = build()
     q = ns["Queries"](synced(ns))
