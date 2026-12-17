@@ -154,7 +154,7 @@ def _context(module: Module, opts: Options) -> dict:
         typing_names.append("NamedTuple")
     # Constant base classes come from anosqlc_runtime; the result builders only
     # when a SELECT needs them, the connection factory machinery always.
-    runtime_names = ["AsyncConnectionBuilder", "ConnectionBuilder", "DEFAULT_PRAGMAS"]
+    runtime_names = ["AsyncConnectionBuilder", "ConnectionBuilder", "DEFAULT_PRAGMAS", "named_query"]
     if needs_result:
         runtime_names += ["AsyncResult", "Result"]
 

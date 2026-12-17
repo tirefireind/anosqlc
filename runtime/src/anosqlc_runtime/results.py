@@ -19,6 +19,8 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, Generic, TypeVar
 
+from anosqlc_runtime.timing import named_query
+
 if TYPE_CHECKING:
     import sqlite3
 
@@ -168,7 +170,7 @@ class Result(Generic[_T]):
     consumed. Pure read.
     """
 
-    __slots__ = ("_conn", "_sql", "_params", "_mapper", "_fields", "_filters", "_order", "_limit", "_offset")
+    __slots__ = ("_conn", "_fields", "_filters", "_limit", "_mapper", "_name", "_offset", "_order", "_params", "_sql")
 
     def __init__(
         self,
@@ -181,6 +183,8 @@ class Result(Generic[_T]):
         order: tuple = (),
         limit: int | None = None,
         offset: int | None = None,
+        *,
+        name: str = "statement",
     ) -> None:
         self._conn = conn
         self._sql = sql
@@ -191,6 +195,7 @@ class Result(Generic[_T]):
         self._order = order
         self._limit = limit
         self._offset = offset
+        self._name = name
 
     def _copy(self, *, filters=None, order=None, limit=None, offset=None) -> Result[_T]:
         return Result(
@@ -203,6 +208,7 @@ class Result(Generic[_T]):
             self._order if order is None else order,
             self._limit if limit is None else limit,
             self._offset if offset is None else offset,
+            name=self._name,
         )
 
     def filter(self, *args, mode: str = "eq", **kwargs) -> Result[_T]:
@@ -237,7 +243,7 @@ class Result(Generic[_T]):
 
     def _exec(self) -> sqlite3.Cursor:
         sql, params = _apply_clauses(self._sql, self._params, self._filters, self._order, self._limit, self._offset)
-        return self._conn.execute(sql, params)
+        return named_query(self._conn, self._name, "execute", sql, params)
 
     def fetchall(self) -> list[_T]:
         cur = self._exec()

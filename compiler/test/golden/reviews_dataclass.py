@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from hashlib import sha256
 from typing import Any, TYPE_CHECKING
 
-from anosqlc_runtime import AsyncConnectionBuilder, AsyncResult, ConnectionBuilder, DEFAULT_PRAGMAS, Result
+from anosqlc_runtime import AsyncConnectionBuilder, AsyncResult, ConnectionBuilder, DEFAULT_PRAGMAS, Result, named_query
 
 if TYPE_CHECKING:
     import aiosqlite
@@ -67,108 +67,111 @@ _MIGRATIONS: tuple[tuple[str, str], ...] = (
 class Queries:
     """Synchronous query API bound to a sqlite3 connection. Returns inert structs."""
 
+    # Keep dispatch out of method scope: SQL binds become Python arguments.
+    __named_query = staticmethod(named_query)
+
     def __init__(self, conn: sqlite3.Connection) -> None:
         self._conn = conn
 
     def list_dispatches(self, *, pr_number: int) -> Result[Dispatches]:
         """All dispatches for a PR, newest first."""
-        return Result(self._conn, "SELECT * FROM dispatches WHERE pr_number = :pr_number ORDER BY dispatched_at DESC;", {"pr_number": pr_number}, lambda _r: Dispatches(*_r), ("id", "pr_number", "head_sha", "session_id", "dispatched_at", ))
+        return Result(self._conn, "SELECT * FROM dispatches WHERE pr_number = :pr_number ORDER BY dispatched_at DESC;", {"pr_number": pr_number}, lambda _r: Dispatches(*_r), ("id", "pr_number", "head_sha", "session_id", "dispatched_at", ), name="list_dispatches")
 
     def get_dispatch(self, *, pr_number: int, head_sha: str) -> Dispatches | None:
-        _cur = self._conn.execute("SELECT * FROM dispatches WHERE pr_number = :pr_number AND head_sha = :head_sha;", {"pr_number": pr_number, "head_sha": head_sha})
+        _cur = self.__named_query(self._conn, "get_dispatch", "execute", "SELECT * FROM dispatches WHERE pr_number = :pr_number AND head_sha = :head_sha;", {"pr_number": pr_number, "head_sha": head_sha})
         _row = _cur.fetchone()
         return Dispatches(*_row) if _row is not None else None
 
     def count_by_state(self) -> Result[CountByStateRow]:
-        return Result(self._conn, "SELECT state, count(*) AS n FROM reviews GROUP BY state;", {}, lambda _r: CountByStateRow(*_r), ("state", "n", ))
+        return Result(self._conn, "SELECT state, count(*) AS n FROM reviews GROUP BY state;", {}, lambda _r: CountByStateRow(*_r), ("state", "n", ), name="count_by_state")
 
     def record_dispatch(self, *, pr_number: int, head_sha: str, session_id: str, dispatched_at: float) -> list[Dispatches]:
-        _cur = self._conn.execute("INSERT INTO dispatches (pr_number, head_sha, session_id, dispatched_at) VALUES (:pr_number, :head_sha, :session_id, :dispatched_at) RETURNING *;", {"pr_number": pr_number, "head_sha": head_sha, "session_id": session_id, "dispatched_at": dispatched_at})
+        _cur = self.__named_query(self._conn, "record_dispatch", "execute", "INSERT INTO dispatches (pr_number, head_sha, session_id, dispatched_at) VALUES (:pr_number, :head_sha, :session_id, :dispatched_at) RETURNING *;", {"pr_number": pr_number, "head_sha": head_sha, "session_id": session_id, "dispatched_at": dispatched_at})
         _rows = _cur.fetchall()
         return [Dispatches(*_r) for _r in _rows]
 
     def upsert_review(self, *, pr_number: int, head_sha: str, state: str, note: str | None) -> int:
-        _cur = self._conn.execute("INSERT INTO reviews (pr_number, head_sha, state, note) VALUES (:pr_number, :head_sha, :state, :note) ON CONFLICT (pr_number, head_sha) DO UPDATE SET state = :state, note = :note;", {"pr_number": pr_number, "head_sha": head_sha, "state": state, "note": note})
+        _cur = self.__named_query(self._conn, "upsert_review", "execute", "INSERT INTO reviews (pr_number, head_sha, state, note) VALUES (:pr_number, :head_sha, :state, :note) ON CONFLICT (pr_number, head_sha) DO UPDATE SET state = :state, note = :note;", {"pr_number": pr_number, "head_sha": head_sha, "state": state, "note": note})
         return _cur.rowcount
 
     def delete_dispatch(self, *, id: int) -> int:
-        _cur = self._conn.execute("DELETE FROM dispatches WHERE id = :id;", {"id": id})
+        _cur = self.__named_query(self._conn, "delete_dispatch", "execute", "DELETE FROM dispatches WHERE id = :id;", {"id": id})
         return _cur.rowcount
 
     def insert_dispatches(self, *, pr_number: int, head_sha: str, session_id: str, dispatched_at: float) -> int | None:
         """Insert a row into `dispatches`; returns the new rowid."""
-        _cur = self._conn.execute("INSERT INTO dispatches (pr_number, head_sha, session_id, dispatched_at) VALUES (:pr_number, :head_sha, :session_id, :dispatched_at)", {"pr_number": pr_number, "head_sha": head_sha, "session_id": session_id, "dispatched_at": dispatched_at})
+        _cur = self.__named_query(self._conn, "insert_dispatches", "execute", "INSERT INTO dispatches (pr_number, head_sha, session_id, dispatched_at) VALUES (:pr_number, :head_sha, :session_id, :dispatched_at)", {"pr_number": pr_number, "head_sha": head_sha, "session_id": session_id, "dispatched_at": dispatched_at})
         return _cur.lastrowid
 
     def get_dispatches(self, *, id: int) -> Dispatches | None:
         """Fetch the `dispatches` row by primary key."""
-        _cur = self._conn.execute("SELECT * FROM dispatches WHERE id = :id", {"id": id})
+        _cur = self.__named_query(self._conn, "get_dispatches", "execute", "SELECT * FROM dispatches WHERE id = :id", {"id": id})
         _row = _cur.fetchone()
         return Dispatches(*_row) if _row is not None else None
 
     def delete_dispatches(self, *, id: int) -> int:
         """Delete the `dispatches` row by primary key."""
-        _cur = self._conn.execute("DELETE FROM dispatches WHERE id = :id", {"id": id})
+        _cur = self.__named_query(self._conn, "delete_dispatches", "execute", "DELETE FROM dispatches WHERE id = :id", {"id": id})
         return _cur.rowcount
 
     def update_dispatches(self, *, pr_number: int, head_sha: str, session_id: str, dispatched_at: float, id: int) -> int:
         """Update the non-key columns of a `dispatches` row by primary key."""
-        _cur = self._conn.execute("UPDATE dispatches SET pr_number = :pr_number, head_sha = :head_sha, session_id = :session_id, dispatched_at = :dispatched_at WHERE id = :id", {"pr_number": pr_number, "head_sha": head_sha, "session_id": session_id, "dispatched_at": dispatched_at, "id": id})
+        _cur = self.__named_query(self._conn, "update_dispatches", "execute", "UPDATE dispatches SET pr_number = :pr_number, head_sha = :head_sha, session_id = :session_id, dispatched_at = :dispatched_at WHERE id = :id", {"pr_number": pr_number, "head_sha": head_sha, "session_id": session_id, "dispatched_at": dispatched_at, "id": id})
         return _cur.rowcount
 
     def upsert_dispatches(self, *, id: int, pr_number: int, head_sha: str, session_id: str, dispatched_at: float) -> int:
         """Insert or update a `dispatches` row (upsert on primary key)."""
-        _cur = self._conn.execute("INSERT INTO dispatches (id, pr_number, head_sha, session_id, dispatched_at) VALUES (:id, :pr_number, :head_sha, :session_id, :dispatched_at) ON CONFLICT (id) DO UPDATE SET pr_number = excluded.pr_number, head_sha = excluded.head_sha, session_id = excluded.session_id, dispatched_at = excluded.dispatched_at", {"id": id, "pr_number": pr_number, "head_sha": head_sha, "session_id": session_id, "dispatched_at": dispatched_at})
+        _cur = self.__named_query(self._conn, "upsert_dispatches", "execute", "INSERT INTO dispatches (id, pr_number, head_sha, session_id, dispatched_at) VALUES (:id, :pr_number, :head_sha, :session_id, :dispatched_at) ON CONFLICT (id) DO UPDATE SET pr_number = excluded.pr_number, head_sha = excluded.head_sha, session_id = excluded.session_id, dispatched_at = excluded.dispatched_at", {"id": id, "pr_number": pr_number, "head_sha": head_sha, "session_id": session_id, "dispatched_at": dispatched_at})
         return _cur.rowcount
 
     def insert_or_ignore_dispatches(self, *, pr_number: int, head_sha: str, session_id: str, dispatched_at: float) -> int:
         """Insert into `dispatches`, ignoring the row on conflict; returns rowcount (0 = ignored)."""
-        _cur = self._conn.execute("INSERT OR IGNORE INTO dispatches (pr_number, head_sha, session_id, dispatched_at) VALUES (:pr_number, :head_sha, :session_id, :dispatched_at)", {"pr_number": pr_number, "head_sha": head_sha, "session_id": session_id, "dispatched_at": dispatched_at})
+        _cur = self.__named_query(self._conn, "insert_or_ignore_dispatches", "execute", "INSERT OR IGNORE INTO dispatches (pr_number, head_sha, session_id, dispatched_at) VALUES (:pr_number, :head_sha, :session_id, :dispatched_at)", {"pr_number": pr_number, "head_sha": head_sha, "session_id": session_id, "dispatched_at": dispatched_at})
         return _cur.rowcount
 
     def upsert_dispatches_by_pr_number_head_sha(self, *, pr_number: int, head_sha: str, session_id: str, dispatched_at: float) -> int:
         """Insert or update a `dispatches` row, keyed on the unique (pr_number, head_sha)."""
-        _cur = self._conn.execute("INSERT INTO dispatches (pr_number, head_sha, session_id, dispatched_at) VALUES (:pr_number, :head_sha, :session_id, :dispatched_at) ON CONFLICT (pr_number, head_sha) DO UPDATE SET session_id = excluded.session_id, dispatched_at = excluded.dispatched_at", {"pr_number": pr_number, "head_sha": head_sha, "session_id": session_id, "dispatched_at": dispatched_at})
+        _cur = self.__named_query(self._conn, "upsert_dispatches_by_pr_number_head_sha", "execute", "INSERT INTO dispatches (pr_number, head_sha, session_id, dispatched_at) VALUES (:pr_number, :head_sha, :session_id, :dispatched_at) ON CONFLICT (pr_number, head_sha) DO UPDATE SET session_id = excluded.session_id, dispatched_at = excluded.dispatched_at", {"pr_number": pr_number, "head_sha": head_sha, "session_id": session_id, "dispatched_at": dispatched_at})
         return _cur.rowcount
 
     def list_reviews(self) -> Result[Reviews]:
         """All rows of `reviews`."""
-        return Result(self._conn, "SELECT * FROM reviews", {}, lambda _r: Reviews(*_r), ("pr_number", "head_sha", "state", "note", ))
+        return Result(self._conn, "SELECT * FROM reviews", {}, lambda _r: Reviews(*_r), ("pr_number", "head_sha", "state", "note", ), name="list_reviews")
 
     def insert_reviews(self, *, pr_number: int, head_sha: str, state: str, note: str | None) -> int | None:
         """Insert a row into `reviews`; returns the new rowid."""
-        _cur = self._conn.execute("INSERT INTO reviews (pr_number, head_sha, state, note) VALUES (:pr_number, :head_sha, :state, :note)", {"pr_number": pr_number, "head_sha": head_sha, "state": state, "note": note})
+        _cur = self.__named_query(self._conn, "insert_reviews", "execute", "INSERT INTO reviews (pr_number, head_sha, state, note) VALUES (:pr_number, :head_sha, :state, :note)", {"pr_number": pr_number, "head_sha": head_sha, "state": state, "note": note})
         return _cur.lastrowid
 
     def get_reviews(self, *, pr_number: int, head_sha: str) -> Reviews | None:
         """Fetch the `reviews` row by primary key."""
-        _cur = self._conn.execute("SELECT * FROM reviews WHERE pr_number = :pr_number AND head_sha = :head_sha", {"pr_number": pr_number, "head_sha": head_sha})
+        _cur = self.__named_query(self._conn, "get_reviews", "execute", "SELECT * FROM reviews WHERE pr_number = :pr_number AND head_sha = :head_sha", {"pr_number": pr_number, "head_sha": head_sha})
         _row = _cur.fetchone()
         return Reviews(*_row) if _row is not None else None
 
     def delete_reviews(self, *, pr_number: int, head_sha: str) -> int:
         """Delete the `reviews` row by primary key."""
-        _cur = self._conn.execute("DELETE FROM reviews WHERE pr_number = :pr_number AND head_sha = :head_sha", {"pr_number": pr_number, "head_sha": head_sha})
+        _cur = self.__named_query(self._conn, "delete_reviews", "execute", "DELETE FROM reviews WHERE pr_number = :pr_number AND head_sha = :head_sha", {"pr_number": pr_number, "head_sha": head_sha})
         return _cur.rowcount
 
     def update_reviews(self, *, state: str, note: str | None, pr_number: int, head_sha: str) -> int:
         """Update the non-key columns of a `reviews` row by primary key."""
-        _cur = self._conn.execute("UPDATE reviews SET state = :state, note = :note WHERE pr_number = :pr_number AND head_sha = :head_sha", {"state": state, "note": note, "pr_number": pr_number, "head_sha": head_sha})
+        _cur = self.__named_query(self._conn, "update_reviews", "execute", "UPDATE reviews SET state = :state, note = :note WHERE pr_number = :pr_number AND head_sha = :head_sha", {"state": state, "note": note, "pr_number": pr_number, "head_sha": head_sha})
         return _cur.rowcount
 
     def upsert_reviews(self, *, pr_number: int, head_sha: str, state: str, note: str | None) -> int:
         """Insert or update a `reviews` row (upsert on primary key)."""
-        _cur = self._conn.execute("INSERT INTO reviews (pr_number, head_sha, state, note) VALUES (:pr_number, :head_sha, :state, :note) ON CONFLICT (pr_number, head_sha) DO UPDATE SET state = excluded.state, note = excluded.note", {"pr_number": pr_number, "head_sha": head_sha, "state": state, "note": note})
+        _cur = self.__named_query(self._conn, "upsert_reviews", "execute", "INSERT INTO reviews (pr_number, head_sha, state, note) VALUES (:pr_number, :head_sha, :state, :note) ON CONFLICT (pr_number, head_sha) DO UPDATE SET state = excluded.state, note = excluded.note", {"pr_number": pr_number, "head_sha": head_sha, "state": state, "note": note})
         return _cur.rowcount
 
     def insert_or_ignore_reviews(self, *, pr_number: int, head_sha: str, state: str, note: str | None) -> int:
         """Insert into `reviews`, ignoring the row on conflict; returns rowcount (0 = ignored)."""
-        _cur = self._conn.execute("INSERT OR IGNORE INTO reviews (pr_number, head_sha, state, note) VALUES (:pr_number, :head_sha, :state, :note)", {"pr_number": pr_number, "head_sha": head_sha, "state": state, "note": note})
+        _cur = self.__named_query(self._conn, "insert_or_ignore_reviews", "execute", "INSERT OR IGNORE INTO reviews (pr_number, head_sha, state, note) VALUES (:pr_number, :head_sha, :state, :note)", {"pr_number": pr_number, "head_sha": head_sha, "state": state, "note": note})
         return _cur.rowcount
 
     def replace_reviews(self, *, pr_number: int, head_sha: str, state: str, note: str | None) -> int:
         """Insert or replace a whole `reviews` row (delete-then-insert on conflict; fires triggers)."""
-        _cur = self._conn.execute("INSERT OR REPLACE INTO reviews (pr_number, head_sha, state, note) VALUES (:pr_number, :head_sha, :state, :note)", {"pr_number": pr_number, "head_sha": head_sha, "state": state, "note": note})
+        _cur = self.__named_query(self._conn, "replace_reviews", "execute", "INSERT OR REPLACE INTO reviews (pr_number, head_sha, state, note) VALUES (:pr_number, :head_sha, :state, :note)", {"pr_number": pr_number, "head_sha": head_sha, "state": state, "note": note})
         return _cur.rowcount
 
     @contextmanager
@@ -186,14 +189,14 @@ class Queries:
             _conn.commit()
         if mode not in ("DEFERRED", "IMMEDIATE", "EXCLUSIVE"):
             raise ValueError(f"a transaction's mode is DEFERRED, IMMEDIATE or EXCLUSIVE, not {mode!r}")
-        _conn.execute(f"BEGIN {mode}")
+        self.__named_query(_conn, "begin", "execute", f"BEGIN {mode}")
         try:
             yield self
         except BaseException:
-            _conn.execute("ROLLBACK")
+            self.__named_query(_conn, "rollback", "execute", "ROLLBACK")
             raise
         else:
-            _conn.execute("COMMIT")
+            self.__named_query(_conn, "commit", "execute", "COMMIT")
 
 
     def migrate(self) -> list[str]:

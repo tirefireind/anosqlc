@@ -43,6 +43,14 @@ class {{ name }}:
 {% endfor %}
 {%- endmacro -%}
 
+{%- macro sql_call(conn, operation, name, is_async) -%}
+{% if is_async -%}
+await {{ conn }}.{{ operation }}(
+{%- else -%}
+self.__named_query({{ conn }}, {{ name | pyliteral }}, {{ operation | pyliteral }},{{ " " }}
+{%- endif %}
+{%- endmacro -%}
+
 {%- macro method(q, is_async) -%}
 {% set aw = "await " if is_async else "" %}
 {% set is_builder = q.kind == "many" %}
@@ -58,26 +66,26 @@ class {{ name }}:
         """{{ q.doc }}"""
 {% endif %}
 {% if q.kind == "many" %}
-        return {{ "AsyncResult" if is_async else "Result" }}(self._conn, {{ q.sql | pyliteral }}, {{ bindsdict(q.params) }}, lambda _r: {{ construct(q.row, "_r", q.row_fields) }}, ({% for f in q.row_fields %}{{ f | pyliteral }}, {% endfor %}))
+        return {{ "AsyncResult" if is_async else "Result" }}(self._conn, {{ q.sql | pyliteral }}, {{ bindsdict(q.params) }}, lambda _r: {{ construct(q.row, "_r", q.row_fields) }}, ({% for f in q.row_fields %}{{ f | pyliteral }}, {% endfor %}){% if not is_async %}, name={{ q.name | pyliteral }}{% endif %})
 {%- elif q.kind == "returning_rows" %}
-        _cur = {{ aw }}self._conn.execute({{ q.sql | pyliteral }}{{ bindsarg(q.params) }})
+        _cur = {{ sql_call("self._conn", "execute", q.name, is_async) }}{{ q.sql | pyliteral }}{{ bindsarg(q.params) }})
         _rows = {{ aw }}_cur.fetchall()
         return [{{ construct(q.row, "_r", q.row_fields) }} for _r in _rows]
 {%- elif q.kind == "one" %}
-        _cur = {{ aw }}self._conn.execute({{ q.sql | pyliteral }}{{ bindsarg(q.params) }})
+        _cur = {{ sql_call("self._conn", "execute", q.name, is_async) }}{{ q.sql | pyliteral }}{{ bindsarg(q.params) }})
         _row = {{ aw }}_cur.fetchone()
         return {{ construct(q.row, "_row", q.row_fields) }} if _row is not None else None
 {%- elif q.kind == "lastrowid" %}
-        _cur = {{ aw }}self._conn.execute({{ q.sql | pyliteral }}{{ bindsarg(q.params) }})
+        _cur = {{ sql_call("self._conn", "execute", q.name, is_async) }}{{ q.sql | pyliteral }}{{ bindsarg(q.params) }})
         return _cur.lastrowid
 {%- elif q.kind == "modify" %}
-        _cur = {{ aw }}self._conn.execute({{ q.sql | pyliteral }}{{ bindsarg(q.params) }})
+        _cur = {{ sql_call("self._conn", "execute", q.name, is_async) }}{{ q.sql | pyliteral }}{{ bindsarg(q.params) }})
         return _cur.rowcount
 {%- elif q.kind == "modify_many" %}
-        _cur = {{ aw }}self._conn.executemany({{ q.sql | pyliteral }}, params)
+        _cur = {{ sql_call("self._conn", "executemany", q.name, is_async) }}{{ q.sql | pyliteral }}, params)
         return _cur.rowcount
 {%- elif q.kind == "script" %}
-        {{ aw }}self._conn.executescript({{ q.sql | pyliteral }})
+        {{ sql_call("self._conn", "executescript", q.name, is_async) }}{{ q.sql | pyliteral }})
 {%- endif %}
 {%- endmacro -%}
 
@@ -123,14 +131,14 @@ class {{ name }}:
             _conn.commit()
         if mode not in ("DEFERRED", "IMMEDIATE", "EXCLUSIVE"):
             raise ValueError(f"a transaction's mode is DEFERRED, IMMEDIATE or EXCLUSIVE, not {mode!r}")
-        _conn.execute(f"BEGIN {mode}")
+        self.__named_query(_conn, "begin", "execute", f"BEGIN {mode}")
         try:
             yield self
         except BaseException:
-            _conn.execute("ROLLBACK")
+            self.__named_query(_conn, "rollback", "execute", "ROLLBACK")
             raise
         else:
-            _conn.execute("COMMIT")
+            self.__named_query(_conn, "commit", "execute", "COMMIT")
 {% endif %}
 {%- endmacro -%}
 
@@ -193,6 +201,11 @@ class {{ cls }}:
     """{{ kind }} query API bound to {{ drv }} connection. Returns inert structs."""
 {% endif %}
 
+{% if not is_async %}
+    # Keep dispatch out of method scope: SQL binds become Python arguments.
+    __named_query = staticmethod(named_query)
+
+{% endif %}
     def __init__(self, conn: {{ conn_t }}) -> None:
         self._conn = conn
 {% for q in queries %}

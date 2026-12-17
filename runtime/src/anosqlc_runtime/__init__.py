@@ -19,6 +19,7 @@ from anosqlc_runtime.connection import (
     Hook,
 )
 from anosqlc_runtime.results import AsyncResult, Result
+from anosqlc_runtime.timing import QueryTiming, named_query
 
 __all__ = [
     "DEFAULT_PRAGMAS",
@@ -27,5 +28,7 @@ __all__ = [
     "AsyncResult",
     "ConnectionBuilder",
     "Hook",
+    "QueryTiming",
     "Result",
+    "named_query",
 ]

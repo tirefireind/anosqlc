@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import sqlite3
+from contextlib import closing
 from pathlib import Path
 
 import aiosqlite
@@ -17,6 +18,7 @@ import pytest
 from anosqlc.codegen import Options
 from anosqlc.compile import compile_texts
 from anosqlc_migrate import AsyncMigrator, Migrator
+from anosqlc_runtime import ConnectionBuilder, QueryTiming
 
 FIXTURE = (Path(__file__).parent / "fixtures" / "reviews.sql").read_text()
 
@@ -26,6 +28,24 @@ def build(backend: str = "dataclass", frozen: bool = False, by_name: bool = Fals
     ns: dict = {}
     exec(compile(src, "<anosqlc:reviews>", "exec"), ns)  # noqa: S102 - generated, trusted
     return ns
+
+
+@pytest.mark.parametrize("timed", [False, True])
+def test_query_bind_cannot_shadow_timing_helper(timed):
+    sql = (Path(__file__).parent / "fixtures" / "timing_bind.sql").read_text()
+    src = compile_texts([sql], Options(source="timing_bind.sql"))
+    ns: dict = {}
+    exec(compile(src, "<anosqlc:timing_bind>", "exec"), ns)  # noqa: S102 - generated, trusted
+    seen = []
+
+    def observe(query, phase, elapsed_ns, outcome):
+        seen.append((query, phase, outcome))
+
+    timing = QueryTiming(observe, step_batch_ns=1) if timed else None
+    with closing(ConnectionBuilder(":memory:", pragmas=(), timing=timing).open()) as conn:
+        row = ns["Queries"](conn).lookup(named_query="first", _anosqlc_named_query="second")
+    assert (row.bound_value, row.other_value) == ("first", "second")
+    assert seen == ([("lookup", "execute", "ok"), ("lookup", "fetch", "ok")] if timed else [])
 
 
 # A ``reviews`` table whose PHYSICAL column order is reversed from the declared
